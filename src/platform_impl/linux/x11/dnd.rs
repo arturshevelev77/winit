@@ -146,8 +146,18 @@ impl Dnd {
     pub fn parse_data(&self, data: &mut [c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
         if !data.is_empty() {
             let mut path_list = Vec::new();
-            let decoded = percent_decode(data).decode_utf8()?.into_owned();
-            for uri in decoded.split("\r\n").filter(|u| !u.is_empty()) {
+            let raw = std::str::from_utf8(data)?;
+            for uri in raw.split("\r\n").filter(|u| !u.is_empty()) {
+                // Browser links arrive as plain http(s) URIs in the same `text/uri-list`
+                // payload that is normally used for files. Pass them through untouched
+                // (no percent-decoding) so the application can handle link drops itself.
+                if uri.starts_with("http://") || uri.starts_with("https://") {
+                    path_list.push(PathBuf::from(uri));
+                    continue;
+                }
+
+                let decoded = percent_decode(uri.as_bytes()).decode_utf8()?.into_owned();
+                let uri = decoded.as_str();
                 // The format is specified as protocol://host/path
                 // However, it's typically simply protocol:///path
                 let path_str = if uri.starts_with("file://") {

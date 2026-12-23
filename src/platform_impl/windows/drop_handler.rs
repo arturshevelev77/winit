@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::core::{IUnknown, GUID, HRESULT};
 use windows_sys::Win32::Foundation::{DV_E_FORMATETC, HWND, POINTL, S_OK};
 use windows_sys::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
-use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Ole::{
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_NONE, ReleaseStgMedium,
+};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 
 use tracing::debug;
@@ -93,7 +96,18 @@ impl FileDropHandler {
                 });
             })
         };
-        drop_handler.hovered_is_valid = hdrop.is_some();
+        let hovered_url = if hdrop.is_none() {
+            unsafe { Self::read_unicode_text(pDataObj) }.filter(|url| Self::is_web_url(url))
+        } else {
+            None
+        };
+        drop_handler.hovered_is_valid = hdrop.is_some() || hovered_url.is_some();
+        if let Some(url) = hovered_url {
+            drop_handler.send_event(Event::WindowEvent {
+                window_id: RootWindowId(WindowId(drop_handler.window)),
+                event: HoveredFile(PathBuf::from(url)),
+            });
+        }
         drop_handler.cursor_effect =
             if drop_handler.hovered_is_valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
         unsafe {
@@ -149,9 +163,59 @@ impl FileDropHandler {
         };
         if let Some(hdrop) = hdrop {
             unsafe { DragFinish(hdrop) };
+        } else if let Some(url) =
+            unsafe { Self::read_unicode_text(pDataObj) }.filter(|url| Self::is_web_url(url))
+        {
+            // Links dragged from a browser are exposed as plain text, not as `CF_HDROP`.
+            // Forward them through the usual `DroppedFile` path so applications can treat
+            // a dropped link just like a dropped `.url` file.
+            drop_handler.send_event(Event::WindowEvent {
+                window_id: RootWindowId(WindowId(drop_handler.window)),
+                event: DroppedFile(PathBuf::from(url)),
+            });
         }
 
         S_OK
+    }
+
+    fn is_web_url(text: &str) -> bool {
+        text.starts_with("http://") || text.starts_with("https://")
+    }
+
+    /// Reads `CF_UNICODETEXT` from a drag-and-drop data object.
+    unsafe fn read_unicode_text(data_obj: *const IDataObject) -> Option<String> {
+        use windows_sys::Win32::System::Com::STGMEDIUM;
+
+        let drop_format = FORMATETC {
+            cfFormat: CF_UNICODETEXT,
+            ptd: ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL as u32,
+        };
+        let mut medium: STGMEDIUM = unsafe { std::mem::zeroed() };
+        let get_data_fn = unsafe { (*(*data_obj).cast::<IDataObjectVtbl>()).GetData };
+        if unsafe { get_data_fn(data_obj as *mut _, &drop_format, &mut medium) } < 0 {
+            return None;
+        }
+
+        let hglobal = unsafe { medium.u.hGlobal };
+        let ptr = unsafe { GlobalLock(hglobal) } as *const u16;
+        let text = if ptr.is_null() {
+            None
+        } else {
+            let len = unsafe { GlobalSize(hglobal) } / 2;
+            let units = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let end = units.iter().position(|&c| c == 0).unwrap_or(len);
+            let text = OsString::from_wide(&units[..end])
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            unsafe { GlobalUnlock(hglobal) };
+            Some(text)
+        };
+        unsafe { ReleaseStgMedium(&mut medium) };
+        text
     }
 
     unsafe fn from_interface<'a, InterfaceT>(this: *mut InterfaceT) -> &'a mut FileDropHandlerData {
